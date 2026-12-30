@@ -4,12 +4,16 @@ import PackageDescription
 let package = Package(
     name: "BudsANC",
     platforms: [.macOS(.v14)],
+    dependencies: [],
     targets: [
         .executableTarget(
             name: "BudsANC",
-            sources: ["Sources/ANCApp/main.swift"],
+            path: "",
+            sources: [
+                "Sources/ANCApp/main.swift",
+            ],
             linkerSettings: [
-                .unsafeFlags(["-framework", "IOBluetooth", "-framework", "CoreBluetooth"]),
+                .unsafeFlags(["-framework", "IOBluetooth", "-framework", "CoreBluetooth", "-framework", "AVFoundation", "-framework", "AppKit"]),
             ]
         ),
     ]
