@@ -1,0 +1,12 @@
+.DS_Store
+tools/btprobe
+tools/serialcli
+tools/blescan
+tools/gattcli
+tools/sweep_oracle
+tools/sweep1.txt
+tools/*.out
+tools/*.err
+src/clarityd
+*.o
+.build/
