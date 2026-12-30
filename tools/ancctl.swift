@@ -415,7 +415,7 @@ guard !requests.isEmpty else {
     ancctl — realme Buds Air 5 vendor command tool
 
       ancctl --battery | --fw | --anc-read | --touch | --misc | --sub
-      ancctl --anc off|trans|nc|nc-smart|nc-max|nc-deep|nc-moderate|nc-mild
+      ancctl --anc off|trans|nc|nc-deep|nc-medium|nc-light|nc-smart
       ancctl --raw 0106 [--payload "hex"]
       --ble / --rfcomm force a transport (default: RFCOMM, BLE fallback)
       --listen N   keep watching status pushes N extra seconds after a reply

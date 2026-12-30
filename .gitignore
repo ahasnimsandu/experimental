@@ -11,3 +11,6 @@ src/clarityd
 *.o
 .build/
 tools/ancctl
+research/OppoPods/
+research/WinMelody/
+research/realme-ancctl/
