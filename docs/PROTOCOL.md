@@ -115,39 +115,43 @@ FIRMWARE-PATH.md target. Tier 3 is out of scope for these buds.
 - 115200 8N1, raw binary (no line discipline needed — we set termios by hand).
 - No heartbeat/unsolicited traffic when passive (measured over 3 s listen).
 
-### 4.2 Observed frame format
+### 4.2 Wire frame format (VERIFIED 2026-05 — supersedes earlier hypotheses)
+
+Both transports (RFCOMM ch12 and BLE `08A4-0003` write / `08A4-0002` notify)
+carry the identical framing. Encoder matches `realme-ancctl`'s
+`encode_oppo_message()` byte-for-byte:
 
 ```
-byte:   [0]    [1]      [2 .. 2+LEN-1]
-        0xAA   LEN      PAYLOAD[LEN]
+off  size  field
+[0]   1    0xAA          magic
+[1]   1    LEN           = 7 + payloadLen  (counts everything after this byte)
+[2]   2    00 00         constant
+[4]   2    CMD           little-endian command id
+[6]   1    SEQ           host increments per command; ECHOED in the response
+[7]   2    payloadLen    little-endian
+[9]   N    payload
 ```
 
-Verified on two samples (length field matches payload exactly, both):
+**Responses use `CMD | 0x8000`** (battery request `0x0106` → reply `0x8106`,
+ANC set `0x0404` → ack `0x8404`). Unsolicted pushes arrive with their own
+command ids (`0x0204` status/event push, `0x050E` battery heartbeat ~45 s).
+
+Verified samples (2026-05-30, live buds):
 
 ```
-Resp to "AT\r\n"           (15 B total: 0xAA + 13 + 13 payload)
-aa 0d 00 00 04 02 3d 06 00 01 02 01 46 03 00
-   ^^ LEN=0x0D=13
-      payload: 00 00 04 02 3d 06 00 01 02 01 46 03 00
-
-Resp to "AT+VERSION?\r\n"  (25 B total: 0xAA + 23 + 23 payload)
-aa 17 00 00 0e 05 3e 10 00 03 01 54 0e 00 00 02 00 00 00 00 03 00 00 00 00
-   ^^ LEN=0x17=23
-      payload: 00 00 0e 05 3e 10 00 03 01 54 0e 00 00 02 00 00 00 00 03 00 00 00 00
+TX battery req      aa 07 00 00 06 01 00 00 00
+RX battery resp     aa 0f 00 00 06 81 00 08 00 | 00 03 01 28 02 50 03 46
+TX ANC set (NC)     aa 0a 00 00 04 04 00 03 00 01 01 02
+RX ANC set ack      aa 08 00 00 04 84 00 01 00 00     (status 00 = OK)
+RX status push F1   aa 0f 00 00 04 02 .. 08 00 | 01 03 01 1E 02 50 03 00
+RX status push F2   aa 17 00 00 0e 05 .. 10 00 | 03 01 69 0e 00 00 02 c7 ...
 ```
 
-Hypotheses for payload interior (needs N>2 samples — see
-REVERSE-ENGINEERING.md open questions):
-
-- Bytes `[0:2]` = `00 00` in both — candidate status/seq pair, or a 16-bit
-  little-endian "OK" result code.
-- Frame 1 `[2]=04, [3]=02` vs frame 2 `[2]=0e, [3]=05` — `[2]` correlates
-  with remaining payload length (0x0D-3=10? no; 0x04 vs 0x0e), `[3]` could
-  be a TLV count (2 vs 5 elements). Frame 2 payload ends in a run of `00`s
-  consistent with fixed-width numeric TLV values.
-- Both frames end `... 03 00` / `... 00 00 00 00` — trailing `00`s could be
-  (i) zero padding, (ii) a CRC8 that happens to be 0, or (iii) no CRC at all.
-  **We cannot distinguish (i)/(ii)/(iii) with two samples**; see §4.3.
+Push payload shape: `[eventCode][count]([type][value])*count` —
+`event 01` = battery (`type 1=L 2=R 3=Case`, value = %; L/R/Case),
+`event 02` = wear (`value bit 0x01` worn, `0x03` = firmly seated),
+`event 03` = ANC mode change. Open: exact `event 03` field semantics
+(observed `03 01 01 01`, `03 02 01 0A`).
 
 ### 4.3 Proposed CLARITY frame extension (backward compatible)
 
@@ -165,21 +169,57 @@ byte:   [0]    [1]    [2]     [3]        [4 .. 4+LEN-1]      [4+LEN]
 - `CRC8` over `SEQ..end-of-TLV`, poly **0x07**, init 0x00, no reflect,
   xorout 0x00 (CRC-8/SMBUS parameters).
 
-**Reconciliation with observed frames:**
-
-| Hypothesis | Observed frame 1 mapped | Status |
-|---|---|---|
-| H1: stock frames have SEQ=0, no CRC | `00`=SEQ0, `00`=OPCODE0(status/echo), rest TLV, no CRC byte | Fits both frames; OPCODE 0x00 = "OK/unsolicited status" |
-| H2: stock frames have CRC as last byte | CRC = `00` twice — CRC8(0x07,init0) over those specific payloads evaluating to 0x00 twice in a row is ~1/256² improbability ⇒ **H2 unlikely** unless CRC only covers a prefix | Testable: compute CRC-8/0x07 over candidate prefixes offline once we have ≥20 samples |
-| H3: LEN excludes a trailing CRC | Total length would be 0xAA+LEN+1; observed totals were exactly 2+LEN | **Contradicted by byte counts** |
-
-Working assumption: **H1** — stock frames are `0xAA | LEN | SEQ=0 | OPCODE |
-TLV...` with no CRC, and our extension adds CRC only for frames *we* originate.
-Firmware that ignores an unknown trailing byte still parses; we verify by
-round-trip in Stage 1. If firmware rejects trailing CRC, we fall back to
-stock layout + SEQ-in-place-of-status-byte negotiation.
+**Superseded by §4.2** — the stock format is now fully decoded (`00 00 |
+CMD(2 LE) | SEQ | paylen(2 LE) | payload`), so the H1/H2/H3 reconciliation
+below is obsolete. The CLARITY extension must ride *inside* the real format:
+use an unassigned `CMD` with `SEQ` already present in the stock header, and
+optionally append a trailing CRC8 byte to *our* payload (stock commands we
+originated are unaffected). Rollout rule unchanged: firmware that ignores an
+unknown trailing byte still parses; verify by round-trip in Stage 1.
 
 ### 4.4 Command set
+
+#### 4.4.1 Stock commands — VERIFIED live (2026-05-30)
+
+| CMD | Name | Payload | Reply | Notes |
+|---|---|---|---|---|
+| `0x0105` | FW_GET | — | `0x8105` | CSV: `(component,field,value)*` — L/R FW **1.1.0.52**, case `0` |
+| `0x0106` | BATTERY_GET | — | `0x8106` | `[flags][count](type,level)*count`, type 1=L 2=R 3=Case |
+| `0x0108` | TOUCH_GET | `02 03 01` | `0x8108` | gesture/touch config |
+| `0x0109` | WEAR_GET | — | `0x8109` | `[status][count](comp,bits)*`; `bits 0x03` = firmly seated, `0x01` = flag only |
+| `0x010C` | ANC_GET | `01 01` | `0x810C` | `[00][01][(01,mode)]`; mode = ANC bitmap (below) |
+| `0x010D` | MISC_GET (BatchQuery) | `[count, featureIds…]` | `0x810D` | first byte = number of feature ids queried |
+| `0x0204` | status/event PUSH | — | — | unsolicited; see §4.2 push events |
+| `0x0205` | SUBSCRIPTION_SET | `09 01 02 03 05` | none observed | enables event pushes |
+| `0x0404` | **ANC_SET** | `01 01 <bitmap>` | `0x8404 [status]` | `00`=OK; `0x0E`=rejected (wear gate) |
+| `0x050E` | heartbeat PUSH | — | — | 25 B, ~45 s cadence |
+
+**ANC bitmap** (byte 3 of `0x0404` payload) — verified by set+readback:
+
+| value | mode |
+|---|---|
+| `01` | Off |
+| `02` | Noise Cancellation |
+| `04` | Transparency |
+| `10` / `20` / `40` / `80` | NC strength: deep / medium / light / smart |
+
+Strength bits are combined with the NC bit (`12`, `22`, `42`, `82`); a lone
+level bit acks `00` but the mode reverts to Off. `0x08` (realme-ancctl's
+"NC") is **rejected** on Buds Air 5.
+
+**Ack status codes** (HeyMelody/OppoPods research + observed):
+
+| status | meaning |
+|---|---|
+| `00` | OK |
+| `09` | in call |
+| `0A` (10) | TWS buds not connected to each other |
+| `0B` (11) | buds not worn |
+| `0E` (14) | **rejected — observed when either bud's wear flag ≠ 0x03 (must be firmly seated in both ears)** |
+| `0F` (15) | busy |
+| `10` (16) | battery too low |
+
+#### 4.4.2 Proposed CLARITY opcodes — NOT YET IMPLEMENTED (needs DFU, §8)
 
 | OPCODE | Name | Payload (TLV) | Notes |
 |---|---|---|---|

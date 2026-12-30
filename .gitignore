@@ -10,3 +10,4 @@ tools/*.err
 src/clarityd
 *.o
 .build/
+tools/ancctl

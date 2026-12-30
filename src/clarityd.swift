@@ -209,7 +209,7 @@ final class SpectralDenoiser {
     private var imagp: [Float]
     private let overSub: Float = 1.5
     private let floorGain: Float = 0.1        // -20 dB
-    private let rise: Float = 1.0008
+    private var bbLevel: Float = 0.05         // broadband noise level (fast-up / slow-down EMA)
     private let gSmooth: Float = 0.55
     private var ifftScale: Float = 1
 
@@ -295,12 +295,25 @@ final class SpectralDenoiser {
                 vDSP_fft_zrip(setup, &sc, 1, log2n, FFTDirection(FFT_FORWARD))
 
                 let bins = n / 2
+                // pass 1: broadband noise level = mean magnitude across bins.
+                // Fast when noise appears (0.25/frame ≈ 4 frames), slow when it clears
+                // (0.995/frame ≈ 3 s) so residual reverb doesn't pump the gate.
+                var sum: Float = 0
+                for k in 0..<bins {
+                    if k == 0 { sum += fabsf(rb[0]) }
+                    else { sum += (rb[k] * rb[k] + mb[k] * mb[k]).squareRoot() }
+                }
+                let meanMag = sum / Float(bins) + 1e-12
+                if meanMag > bbLevel { bbLevel += (meanMag - bbLevel) * 0.25 }
+                else { bbLevel = bbLevel * 0.995 + meanMag * 0.005 }
+                // pass 2: attenuate bins sitting below the broadband noise level.
+                // Speech/music harmonics tower over the mean and pass untouched;
+                // dense stationary noise sits at the mean and gets gated to -20 dB.
+                let nf = bbLevel
                 for k in 0..<bins {
                     var mag: Float
                     if k == 0 { mag = fabsf(rb[0]) + 1e-12 }
                     else { mag = (rb[k] * rb[k] + mb[k] * mb[k]).squareRoot() + 1e-12 }
-                    var nf = noiseFloor[k]
-                    nf = min(nf * rise, mag)
                     noiseFloor[k] = nf
                     var g = (mag - overSub * nf) / mag
                     if g < floorGain { g = floorGain }
@@ -406,7 +419,7 @@ final class UplinkChain {
         var up: [Float]
         if let cv = converter {
             let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat,
-                                         frameCount: AVAudioFrameCount(cleaned.count))!
+                                         frameCapacity: AVAudioFrameCount(cleaned.count))!
             if let dst = inBuf.floatChannelData {
                 let ch = Int(inFormat.channelCount)
                 for c in 0..<ch { for i in 0..<cleaned.count { dst[c][i] = cleaned[i] } }
@@ -563,11 +576,9 @@ func hasStreams(_ id: AudioObjectID, input: Bool) -> Bool {
 }
 
 func setDevice(_ id: AudioObjectID, on unit: AudioUnit) {
-    var addr = AudioObjectPropertyAddress(mSelector: kAudioOutputUnitProperty_CurrentDevice,
-                                          mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
-    _ = addr
-    let rc = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioScopeGlobal, 0,
-                                  &id, UInt32(MemoryLayout<AudioObjectID>.size))
+    var varID = id
+    let rc = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioObjectPropertyScopeGlobal, 0,
+                                  &varID, UInt32(MemoryLayout<AudioObjectID>.size))
     if rc != noErr { die("setDevice failed rc=\(rc)") }
 }
 
@@ -581,7 +592,6 @@ func processFile(input: String, output: String, chainName: String, profile: Stri
 
     var outChain: UplinkChain?
     var dlChain: DownlinkChain?
-    var toMono: AVAudioConverter?
     var outFmt: AVAudioFormat
 
     if chainName == "uplink" {
@@ -590,10 +600,9 @@ func processFile(input: String, output: String, chainName: String, profile: Stri
         outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000,
                                channels: 2, interleaved: false)!
         outChain = UplinkChain(inFormat: inFmt.channelCount == 1 ? inFmt : monoFmt, outFormat: outFmt)
-        if inFmt.channelCount > 1 { toMono = AVAudioConverter(from: inFmt, to: monoFmt) }
     } else {
         outFmt = inFmt
-        dlChain = DownlinkChain(format: inFmt, profile: Profile(string: profile) ?? .music,
+        dlChain = DownlinkChain(format: inFmt, profile: DownlinkChain.Profile(string: profile),
                                 precomp: precomp)
     }
 
@@ -739,7 +748,7 @@ func selftest() {
     let at100 = toneRMS(100, &hp)
     hp.reset()
     let at1k = toneRMS(1000, &hp)
-    let atten = 20 * log10(at100 / (at1k + 1e-12))
+    let atten = 20 * log10((at1k + 1e-12) / (at100 + 1e-12))   // positive = 100 Hz rejected
     print(String(format: "[selftest] HP@1k: 100Hz atten = %.1f dB (expect > 30dB) %@", atten, atten > 30 ? "PASS" : "FAIL"))
     if atten <= 30 { fail += 1 }
 
@@ -827,7 +836,8 @@ func selftest() {
     }
     let dlOut = dl.processInterleaved(music)
     var sumIn: Float = 0, sumOut: Float = 0
-    for f in 0..<44100 {
+    let dlFrames = music.count / 2
+    for f in 0..<dlFrames {
         sumIn += music[f * 2] * music[f * 2]
         sumOut += dlOut[f * 2] * dlOut[f * 2]
     }
